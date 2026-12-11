@@ -1,0 +1,242 @@
+name: build-so
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write sources
+        run: |
+          mkdir -p src tools
+          cat > CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(mymod LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          add_library(mymod SHARED src/main.cpp)
+          target_link_libraries(mymod PRIVATE log)
+          target_compile_options(mymod PRIVATE -fvisibility=hidden -Wall -Wextra)
+          EOF
+          cat > src/main.cpp << 'EOF'
+          #include <android/log.h>
+          #include <jni.h>
+          #include <unistd.h>
+
+          #include <atomic>
+          #include <cstddef>
+          #include <mutex>
+          #include <optional>
+          #include <thread>
+
+          #include "maps.hpp"
+
+          #define TAG "mymod"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+          // ---------------------------------------------------------------------------
+          // Build-dependent values. Everything here is UNSET until you confirm it
+          // on your Minecraft build. nullopt means "unknown", never a real zero.
+          // ---------------------------------------------------------------------------
+          namespace BuildConfig {
+              constexpr const char* kGameModule = "libminecraftpe.so";
+
+              // Minecraft version string this config was taken from. Unknown.
+              constexpr const char* kSourceBuild = nullptr;
+
+              // Size of the libminecraftpe.so mapping (end - base), runtime value.
+              // The log prints the real value on first run; copy it here.
+              constexpr std::optional<size_t> kExpectedModuleSize = std::nullopt;
+
+              // Example of how a verified RVA would live here (NOT a real value):
+              // constexpr std::optional<uintptr_t> kSomeFunctionRva = std::nullopt;
+          }
+
+          static void OnGameModuleReady(const ModuleRange& mod) {
+              LOGI("%s base=0x%llx end=0x%llx size=0x%zx", BuildConfig::kGameModule,
+                   static_cast<unsigned long long>(mod.base),
+                   static_cast<unsigned long long>(mod.end), mod.size());
+
+              if (!BuildConfig::kExpectedModuleSize) {
+                  LOGI("kExpectedModuleSize is unset: hooks stay disabled. "
+                       "Copy size above into BuildConfig after confirming the build.");
+                  return;
+              }
+              if (*BuildConfig::kExpectedModuleSize != mod.size()) {
+                  LOGE("Module size mismatch (expected 0x%zx, got 0x%zx): hooks disabled.",
+                       *BuildConfig::kExpectedModuleSize, mod.size());
+                  return;
+              }
+
+              // Hooks and features go here, only after every offset is verified.
+              LOGI("Build validated. No features installed yet.");
+          }
+
+          static void Worker() {
+              ModuleRange mod;
+              for (int i = 0; i < 300; ++i) {  // up to ~30 s
+                  mod = FindModuleInMaps(BuildConfig::kGameModule);
+                  if (mod.found) break;
+                  usleep(100 * 1000);
+              }
+              if (!mod.found) {
+                  LOGE("%s not found in /proc/self/maps", BuildConfig::kGameModule);
+                  return;
+              }
+              OnGameModuleReady(mod);
+          }
+
+          // Three entry points may fire (constructor, JNI_OnLoad, VaytionMod_Load).
+          // Start only once.
+          static void StartOnce() {
+              static std::once_flag flag;
+              std::call_once(flag, [] {
+                  LOGI("start");
+                  std::thread(Worker).detach();
+              });
+          }
+
+          __attribute__((constructor)) static void Init() { StartOnce(); }
+
+          extern "C" __attribute__((visibility("default")))
+          jint JNI_OnLoad(JavaVM*, void*) {
+              StartOnce();
+              return JNI_VERSION_1_6;
+          }
+
+          extern "C" __attribute__((visibility("default")))
+          void VaytionMod_Load(JavaVM*) {
+              StartOnce();
+          }
+          EOF
+          cat > src/maps.hpp << 'EOF'
+          #pragma once
+          #include <cstdint>
+          #include <cstdio>
+          #include <string>
+          #include <string_view>
+
+          struct ModuleRange {
+              uintptr_t base = 0;
+              uintptr_t end = 0;
+              bool found = false;
+              size_t size() const { return end - base; }
+          };
+
+          // Pure function: parses one line of /proc/self/maps.
+          // Returns true only if the mapped path ends with "/<name>".
+          inline bool ParseMapsLine(const std::string& line, std::string_view name,
+                                    uintptr_t& start, uintptr_t& end) {
+              unsigned long long s = 0, e = 0;
+              if (std::sscanf(line.c_str(), "%llx-%llx", &s, &e) != 2) return false;
+              if (e <= s) return false;
+
+              std::string_view path = line;
+              while (!path.empty() && (path.back() == '\n' || path.back() == '\r' || path.back() == ' '))
+                  path.remove_suffix(1);
+              if (path.size() <= name.size() + 1) return false;
+              if (path.substr(path.size() - name.size()) != name) return false;
+              if (path[path.size() - name.size() - 1] != '/') return false;
+
+              start = static_cast<uintptr_t>(s);
+              end = static_cast<uintptr_t>(e);
+              return true;
+          }
+
+          // Lowest start and highest end over all mappings of the module.
+          inline ModuleRange FindModuleInMaps(std::string_view name) {
+              ModuleRange r;
+              FILE* f = std::fopen("/proc/self/maps", "r");
+              if (!f) return r;
+
+              char buf[1024];
+              while (std::fgets(buf, sizeof(buf), f)) {
+                  uintptr_t s = 0, e = 0;
+                  if (!ParseMapsLine(buf, name, s, e)) continue;
+                  if (!r.found || s < r.base) r.base = s;
+                  if (!r.found || e > r.end) r.end = e;
+                  r.found = true;
+              }
+              std::fclose(f);
+              return r;
+          }
+          EOF
+          cat > tools/check_so.py << 'EOF'
+          #!/usr/bin/env python3
+          """Checks the Vaytion hard requirements on a .so file (header level only)."""
+          import os
+          import re
+          import struct
+          import sys
+
+          MAX_BYTES = 350 * 1024 * 1024
+          RESERVED = {"vt_runtime.so", "Vaytion.so"}
+
+
+          def check(path: str) -> bool:
+              ok = True
+              name = os.path.basename(path)
+
+              def report(passed: bool, text: str) -> None:
+                  nonlocal ok
+                  ok = ok and passed
+                  print(("OK   " if passed else "FAIL ") + text)
+
+              report(name.endswith(".so"), "file name ends with .so")
+              size = os.path.getsize(path)
+              report(size < MAX_BYTES, f"size {size} bytes is under 350 MB")
+
+              with open(path, "rb") as f:
+                  head = f.read(20)
+              if len(head) < 20:
+                  report(False, "file is shorter than an ELF header")
+                  return False
+
+              report(head[:4] == b"\x7fELF", "ELF magic 7F 45 4C 46")
+              report(head[4] == 2, f"64-bit (ELF class {head[4]})")
+              machine = struct.unpack_from("<H", head, 18)[0]
+              report(machine == 183, f"machine type {machine} (arm64 = 183)")
+
+              cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+              if cleaned != name:
+                  print(f"NOTE the app will rename it to {cleaned}")
+              if name in RESERVED:
+                  print("NOTE reserved name: the app will rename it to user_mod.so")
+              return ok
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) != 2:
+                  sys.exit("usage: check_so.py <file.so>")
+              sys.exit(0 if check(sys.argv[1]) else 1)
+          EOF
+
+      - name: Configure
+        run: |
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Check
+        run: |
+          python3 tools/check_so.py build/libmymod.so
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d build/libmymod.so | grep NEEDED
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmymod
+          path: build/libmymod.so
